@@ -78,6 +78,7 @@ class DiseaseNet(InMemoryDataset):
         self.svd_n_iter = cfg.disease_net.svd_n_iter
         self.edge_source = cfg.disease_net.edge_source
         self.feature_source = cfg.disease_net.features_to_use
+        self.text_embedding_scale = cfg.disease_net.get('text_embedding_scale', 1.0)
         self.hpo_count_freq_cutoff = cfg.disease_net.hpo_count_freq_cutoff
         self.n_neighbours = cfg.disease_net.n_neighbors
         self.train_positives_path = cfg.disease_net.train_positives_path
@@ -310,6 +311,30 @@ class DiseaseNet(InMemoryDataset):
             svd.fit(x)
             x = svd.transform(x)
             x = torch.tensor(x).float()
+
+        # --- text_embedding source: dense PubMedBERT sentence vectors, appended POST-SVD ---
+        if 'text_embedding' in self.feature_source:
+            import numpy as _np
+            emb_path = osp.join(self.raw_dir, 'disease_text_emb.npz')
+            logging.info(f'Appending text embeddings from {emb_path}')
+            _z = _np.load(emb_path, allow_pickle=True)
+            _ids = [str(i) for i in _z['ids']]
+            _id2row = {c: r for r, c in enumerate(_ids)}
+            _emb = _z['emb'].astype('float32')
+            _scale = float(getattr(self, 'text_embedding_scale', 1.0))
+            _dim = _emb.shape[1]
+            _mapping = self.load_disease_index_feature_mapping()
+            _sorted = sorted(_mapping.keys(), key=lambda k: _mapping[k])
+            _rows, _miss = [], 0
+            for _d in _sorted:
+                _r = _id2row.get(str(_d))
+                if _r is None:
+                    _rows.append(_np.zeros(_dim, dtype='float32')); _miss += 1
+                else:
+                    _rows.append(_emb[_r])
+            _tmat = torch.tensor(_np.vstack(_rows) * _scale, dtype=torch.float)
+            logging.info(f'text_embedding: dim={_dim} scale={_scale} missing={_miss}/{len(_sorted)}')
+            x = _tmat if x is None else torch.cat((x, _tmat), dim=1)
 
         torch.save(x, self.processed_paths[self.ProcessedFileEnum.nodes])
 
