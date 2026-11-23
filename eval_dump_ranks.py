@@ -103,7 +103,9 @@ def main():
     if bip_layers > 0:
         from source.DisGeneFormer_bip import DisGeneFormer as _DGF
         _kw = dict(bipartite_layers=bip_layers,
-                   bipartite_edge_dropout=float(mcfg.get("bipartite_edge_dropout", 0.5)))
+                   bipartite_edge_dropout=float(mcfg.get("bipartite_edge_dropout", 0.5)),
+                   bipartite_combine=str(mcfg.get("bipartite_combine", "last")),
+                   bipartite_agg=str(mcfg.get("bipartite_agg", "mean")))
     else:
         _DGF = DisGeneFormer
     model = _DGF(

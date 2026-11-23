@@ -114,6 +114,8 @@ def main(cfg):
     transformer_dropout = float(model_cfg.get('transformer_dropout', 0.1))
     bipartite_layers = int(model_cfg.get('bipartite_layers', 0))
     bipartite_edge_dropout = float(model_cfg.get('bipartite_edge_dropout', 0.5))
+    bipartite_combine = str(model_cfg.get('bipartite_combine', 'last'))
+    bipartite_agg = str(model_cfg.get('bipartite_agg', 'mean'))
     # --- regression target reframing (defaults preserve the original run) ---
     # pos_weight>1 up-weights positive (score>0) pairs in the loss; target_transform
     # 'binary' fits every positive as 1.0 (Brier-style classification) instead of its
@@ -362,6 +364,11 @@ def main(cfg):
                     if target_transform == 'binary':
                         # Reframe: every positive is 1.0 (classification), not its score.
                         score = 1.0
+                    elif target_transform == 'tiered':
+                        # Relaxed/graded target: DisGeNET scores are approximate, so fit soft
+                        # confidence tiers instead of strict 1.0 (or the collapse-prone raw score).
+                        score = (1.0 if score >= 0.7 else 0.75 if score >= 0.3
+                                 else 0.55 if score >= 0.1 else 0.4)
                 else:
                     score = 1
                 train_tuples.append((row['disease_id'], row['EntrezGene ID'], score))
@@ -561,7 +568,9 @@ def main(cfg):
                 transformer_num_layers=transformer_num_layers,
                 transformer_dropout=transformer_dropout,
                 bipartite_layers=bipartite_layers,
-                bipartite_edge_dropout=bipartite_edge_dropout
+                bipartite_edge_dropout=bipartite_edge_dropout,
+                bipartite_combine=bipartite_combine,
+                bipartite_agg=bipartite_agg
             )
 
             model = model.to(device)

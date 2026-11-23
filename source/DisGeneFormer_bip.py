@@ -76,6 +76,8 @@ class DisGeneFormer(nn.Module):
             transformer_dropout=0.1,
             bipartite_layers=0,
             bipartite_edge_dropout=0.5,
+            bipartite_combine='last',
+            bipartite_agg='mean',
     ):
         super(DisGeneFormer, self).__init__()
         self.mode = mode
@@ -88,6 +90,8 @@ class DisGeneFormer(nn.Module):
         # Inductive bipartite gene<->disease propagation (0 = off, backward-compatible).
         self.bipartite_layers = int(bipartite_layers)
         self.bipartite_edge_dropout = float(bipartite_edge_dropout)
+        self.bipartite_combine = str(bipartite_combine)
+        self.bipartite_agg = str(bipartite_agg)
         if self.bipartite_layers > 0:
             self.bip_gd = nn.Parameter(torch.zeros(1))  # gene -> disease (via associations)
             self.bip_dd = nn.Parameter(torch.zeros(1))  # disease -> disease (kNN; carries signal to unseen)
@@ -172,10 +176,22 @@ class DisGeneFormer(nn.Module):
         cnt.index_add_(0, index, src.new_ones(index.size(0)))
         return out / cnt.clamp(min=1.0).unsqueeze(1)
 
+    def _agg(self, dst, src, src_idx, dst_idx, dim_size):
+        """Aggregate src[src_idx] into dst_idx buckets. mean (LightGCN) or parameter-free
+        dot-product attention (weights each edge by dst-src similarity)."""
+        if self.bipartite_agg == 'attn':
+            from torch_geometric.utils import softmax as _gsm
+            logit = (dst[dst_idx] * src[src_idx]).sum(-1, keepdim=True) / (src.size(1) ** 0.5)
+            alpha = _gsm(logit, dst_idx, num_nodes=dim_size)
+            out = src.new_zeros((dim_size, src.size(1)))
+            out.index_add_(0, dst_idx, alpha * src[src_idx])
+            return out
+        return self._scatter_mean(src[src_idx], dst_idx, dim_size)
+
     def _bipartite(self, g, d, disease_edge_index):
-        """LightGCN-style, leakage-safe. gene->disease (assoc), then disease->disease (kNN) so
-        unseen diseases inherit neighbours' gene signal, then disease->gene. Gated (tanh, init 0 =
-        identity). Association-edge dropout during training reduces target-edge leakage."""
+        """LightGCN-style, leakage-safe. gene->disease (assoc), disease->disease (kNN), disease->gene.
+        bipartite_agg: mean|attn. bipartite_combine: last (final layer) | sum (mean over all layers,
+        LightGCN-style; resists over-smoothing so depth can help). Defaults = original behaviour."""
         if self.bipartite_layers <= 0 or self._assoc_g is None:
             return g, d
         ag, ad = self._assoc_g, self._assoc_d
@@ -184,10 +200,15 @@ class DisGeneFormer(nn.Module):
             ag, ad = ag[keep], ad[keep]
         ks, kt = disease_edge_index[0], disease_edge_index[1]
         ks, kt = torch.cat([ks, kt]), torch.cat([kt, ks])  # symmetrise: unseen diseases must receive
+        g_hist, d_hist = [g], [d]
         for _ in range(self.bipartite_layers):
-            d = d + torch.tanh(self.bip_gd) * self._scatter_mean(g[ag], ad, d.size(0))
-            d = d + torch.tanh(self.bip_dd) * self._scatter_mean(d[ks], kt, d.size(0))
-            g = g + torch.tanh(self.bip_dg) * self._scatter_mean(d[ad], ag, g.size(0))
+            d = d + torch.tanh(self.bip_gd) * self._agg(d, g, ag, ad, d.size(0))
+            d = d + torch.tanh(self.bip_dd) * self._agg(d, d, ks, kt, d.size(0))
+            g = g + torch.tanh(self.bip_dg) * self._agg(g, d, ad, ag, g.size(0))
+            g_hist.append(g); d_hist.append(d)
+        if self.bipartite_combine == 'sum':
+            g = torch.stack(g_hist, 0).mean(0)
+            d = torch.stack(d_hist, 0).mean(0)
         return g, d
 
     @torch.no_grad()
