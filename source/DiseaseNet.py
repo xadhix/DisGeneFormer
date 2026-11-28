@@ -72,6 +72,7 @@ class DiseaseNet(InMemoryDataset):
         self._umls_file = cfg.disease_net.get('umls_file', 'disease_umls.tsv')
         # Option B: edge list file for edge_source == 'umls_relations'.
         self._umls_edges_file = cfg.disease_net.get('umls_edges_file', 'disease_umls_edges.tsv')
+        self._hpo_edges_file = cfg.disease_net.get('hpo_edges_file', 'disease_hpo_semantic_edges.tsv')
 
         self.skip_truncated_svd = cfg.disease_net.skip_truncated_svd
         self.svd_components = cfg.disease_net.svd_components
@@ -155,6 +156,8 @@ class DiseaseNet(InMemoryDataset):
             self.generate_edges_similarity_based()
         if self.edge_source == 'umls_relations':
             self.generate_edges_umls_relations()
+        if self.edge_source == 'hpo_semantic':
+            self.generate_edges_hpo_semantic()
 
         # Create and store the data object
         self.generate_data_object()
@@ -445,6 +448,19 @@ class DiseaseNet(InMemoryDataset):
         edge_attr = edge_attr[order]
         logging.info(f'UMLS-relation graph: {edge_index.shape[1]} directed edges over {n} nodes.')
         torch.save((edge_index, edge_attr), self.processed_paths[self.ProcessedFileEnum.edges])
+
+    def generate_edges_hpo_semantic(self):
+        """HPO information-content semantic kNN disease edges (precomputed file), via the same loader
+        as umls_relations (incl. feature-kNN fallback for isolated nodes). The precomputed file lives
+        in the raw source dir, so copy it into this experiment's raw_dir, then reuse Option B."""
+        import os.path as _osp
+        from shutil import copyfile
+        src = _osp.join('data/disease_net/raw_cui', self._hpo_edges_file)
+        dst = _osp.join(self.raw_dir, self._hpo_edges_file)
+        if _osp.exists(src) and not _osp.exists(dst):
+            copyfile(src, dst)
+        self._umls_edges_file = self._hpo_edges_file   # point Option B's loader at the HPO edge file
+        return self.generate_edges_umls_relations()
 
     def create_disease_index_feature_mapping(self):
         """ Creates a mapping between disease and index to be used in the feature matrix.
