@@ -69,6 +69,7 @@ class GeneNet(InMemoryDataset):
 
         self.humannet_version = cfg.gene_net.humannet_version
         self.features_to_use = cfg.gene_net.features_to_use
+        self.genept_path = cfg.gene_net.get('genept_path', 'data/gene_net/raw/gene_genept.npz')
         self.skip_truncated_svd = cfg.gene_net.skip_truncated_svd
         self.svd_components = cfg.gene_net.svd_components
         self.svd_n_iter = cfg.gene_net.svd_n_iter
@@ -217,6 +218,21 @@ class GeneNet(InMemoryDataset):
                 gene_id = int(parts[gene_id_index])
                 gene_ontology_map[gene_id].add(parts[term_index])
 
+    def _append_genept(self, x, node_index_mapping):
+        """Hstack the Entrez-aligned GenePT embedding block (zeros for unmatched genes) onto x."""
+        import numpy as np
+        d = np.load(self.genept_path)
+        gids, emb = d['gene_ids'], d['emb']
+        gid2row = {int(g): i for i, g in enumerate(gids)}
+        block = np.zeros((len(node_index_mapping), emb.shape[1]), dtype='float32')
+        hit = 0
+        for gid, ni in node_index_mapping.items():
+            r = gid2row.get(int(gid))
+            if r is not None:
+                block[int(ni)] = emb[r]; hit += 1
+        logging.info(f'GenePT features: {hit}/{len(node_index_mapping)} genes matched, dim={emb.shape[1]}')
+        return torch.cat([x, torch.tensor(block).float()], dim=1)
+
     def generate_node_feature_matrix(self):
         logging.info('Creating the feature vectors.')
         node_index_mapping = self.load_node_index_mapping()
@@ -289,6 +305,8 @@ class GeneNet(InMemoryDataset):
             logging.info('Skipped TruncatedSVD')
             x = torch.tensor(x.toarray()).float()
 
+        if 'genept' in self.features_to_use:
+            x = self._append_genept(x, node_index_mapping)
         torch.save(x, self.processed_paths[self.ProcessedFileEnum.nodes])
 
     def generate_node_feature_matrix_gtex(self):
