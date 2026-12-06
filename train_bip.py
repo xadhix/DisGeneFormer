@@ -141,11 +141,17 @@ def main(cfg):
     # chunks of `ranking_disease_batch` with gradient accumulation (each chunk re-encodes the
     # graph), so coverage is independent of K / batch (default off = sub-sampled behaviour).
     ranking_full_coverage = bool(train_cfg.get('ranking_full_coverage', False))
+    # posrank_lambda>0 adds a per-disease POSITIVES-ORDERING term to sampled_softmax/combo: a
+    # pairwise RankNet over each disease's positives, target = their DisGeNET-score order (reuses
+    # the same forward pass -- the positives are already the first n_pos of each candidate block,
+    # so it is ~free). Lever #2 for the §16 within-disease ordering Spearman. Default 0 = off.
+    posrank_lambda = float(train_cfg.get('posrank_lambda', 0.0))
     if task == 'regression':
         print(f"[task] regression | loss={loss_fn_name} | "
               f"target_transform={target_transform} | pos_weight={pos_weight} | "
               f"ranking_num_negatives={ranking_num_negatives} | "
-              f"ranking_disease_batch={ranking_disease_batch} | tau={ranking_temperature}")
+              f"ranking_disease_batch={ranking_disease_batch} | tau={ranking_temperature} | "
+              f"posrank_lambda={posrank_lambda}")
 
 
     def weight_based_edge_pruning(data, removal_prob=0.01, perturb_setting='random'):
@@ -311,6 +317,19 @@ def main(cfg):
     for _d_id, _sub in positives.groupby('disease_id')['EntrezGene ID']:
         _gidx = sorted({gene_id_index_feature_mapping[int(_g)] for _g in _sub})
         pos_gene_idx_by_disease[_d_id] = np.array(_gidx, dtype=np.int64)
+
+    # Per-positive DisGeNET score, aligned to pos_gene_idx_by_disease[d_id] ordering, for the
+    # positives-ORDERING training objective (train.posrank_lambda>0): within a disease, order its
+    # positives by their DisGeNET confidence score. Keyed by disease FEATURE index so the
+    # sampled-softmax loss can look it up with the same keys as pos_by_disease_for().
+    pos_score_by_featidx = {}
+    for _d_id, _sub in positives.groupby('disease_id'):
+        _sc = {}
+        for _g, _y in zip(_sub['EntrezGene ID'], _sub['y']):
+            _ni = gene_id_index_feature_mapping[int(_g)]
+            _sc[_ni] = max(_sc.get(_ni, -1e9), float(_y))   # dedup gene -> max score
+        _aligned = np.array([_sc[_ni] for _ni in pos_gene_idx_by_disease[_d_id]], dtype=np.float32)
+        pos_score_by_featidx[disease_id_index_feature_mapping[_d_id]] = _aligned
 
     # Randomly generate negatives using diseases from positive data and genes from all genes
     def build_negatives_fast(positives_df, all_genes, rng=np.random.default_rng(train_seed)):
@@ -511,19 +530,32 @@ def main(cfg):
                 all_idx = np.concatenate([pos_idx, neg_idx])
                 gene_rows.append(all_idx)
                 dis_rows.append(np.full(len(all_idx), d_idx, dtype=np.int64))
-                blocks.append((cursor, n_pos, len(all_idx)))
+                blocks.append((cursor, n_pos, len(all_idx), d_idx))
                 cursor += len(all_idx)
             batch_idx = torch.from_numpy(
                 np.stack([np.concatenate(gene_rows), np.concatenate(dis_rows)], axis=1)
             ).to(device).long()
             out = model(gene_net_data, disease_net_data, batch_idx)   # [M, out_dim]
             scores = out.squeeze(-1) / tau
-            terms = []
-            for (start, n_pos, n_total) in blocks:
+            terms, order_terms = [], []
+            for (start, n_pos, n_total, d_idx) in blocks:
                 s = scores[start:start + n_total]
                 logZ = torch.logsumexp(s, dim=0)
                 terms.append(logZ - s[:n_pos].mean())   # -mean_p log softmax_p
-            return torch.stack(terms).mean()
+                if posrank_lambda > 0.0 and n_pos >= 2:
+                    # Pairwise RankNet over this disease's positives (first n_pos of the block),
+                    # target = DisGeNET-score order. Push model score higher where DisGeNET is higher.
+                    dgn = torch.as_tensor(pos_score_by_featidx[d_idx], device=device)
+                    sp = s[:n_pos]
+                    mask = (dgn.unsqueeze(1) - dgn.unsqueeze(0) > 0).to(sp.dtype)  # i should rank above j
+                    denom = mask.sum()
+                    if denom > 0:
+                        sdiff = sp.unsqueeze(1) - sp.unsqueeze(0)
+                        order_terms.append((F.softplus(-sdiff) * mask).sum() / denom)
+            loss = torch.stack(terms).mean()
+            if posrank_lambda > 0.0 and order_terms:
+                loss = loss + posrank_lambda * torch.stack(order_terms).mean()
+            return loss
 
         print(f"Start Training")
         best_global_val = 1e80
